@@ -2,6 +2,16 @@
 
 Use the release's one-paste command in an ordinary Windows PowerShell 5.1 or PowerShell 7 session on x64 Windows. The command verifies the SHA256 of a specific source archive before it runs setup. Have the directory (tenant) ID and application (client) ID of your approved public client ready. Both are GUIDs. The account will sign in when it runs a script that needs Graph.
 
+## One paste
+
+Preview release: automated fixture and browser checks pass; native Windows and customer-tenant acceptance remain pending. Paste the complete line into an ordinary Windows PowerShell terminal. It prompts for your existing public tenant/client IDs, verifies the immutable source archive before running setup, and verifies each runtime/module download.
+
+```powershell
+$ErrorActionPreference='Stop'; $s8Ref='adc144c8440b0fb87a51b1894fe53feea9310bc6'; $s8Dir=Join-Path $env:TEMP ('s8-'+[guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $s8Dir | Out-Null; try { if($PSVersionTable.PSVersion.Major -eq 5){[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12}; $s8Zip=Join-Path $s8Dir 'source.zip'; Invoke-WebRequest -UseBasicParsing -Uri ('https://github.com/enkayz/system8/archive/'+$s8Ref+'.zip') -OutFile $s8Zip; if((Get-FileHash -LiteralPath $s8Zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '998b46b28e0358bae495824f404660f8fadeab02cd4448331b9e72d608d12599'){throw 'SHA256 mismatch; installation stopped.'}; Expand-Archive -LiteralPath $s8Zip -DestinationPath $s8Dir; $s8Setup=Join-Path $s8Dir ('system8-'+$s8Ref+'/tools/s8/setup.ps1'); & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $s8Setup; if($LASTEXITCODE -ne 0){throw 'S8 setup failed.'}; $env:Path="$env:LOCALAPPDATA\System8\Standalone\bin;$env:Path"; & "$env:LOCALAPPDATA\System8\Standalone\bin\s8.exe" doctor } finally { Remove-Item -LiteralPath $s8Dir -Recurse -Force }
+```
+
+Pinned source: `adc144c8440b0fb87a51b1894fe53feea9310bc6`. Archive SHA256: `998b46b28e0358bae495824f404660f8fadeab02cd4448331b9e72d608d12599`. These are public release identifiers, not tenant data. Setup installs/configures locally; Graph login happens when you run a read-only command.
+
 ## Install from an already verified source archive
 
 From the extracted repository root, run:

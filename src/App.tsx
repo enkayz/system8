@@ -8,7 +8,7 @@ type Tool = {
   mode: string;
 };
 
-const installer = "$url='https://raw.githubusercontent.com/enkayz/system8/0bb95a0eecd2302a46bd48ea73b7f30f710e06c9/tools/s8/install.ps1'; $path=Join-Path $env:TEMP 'system8-install.ps1'; Invoke-WebRequest -UseBasicParsing $url -OutFile $path; if((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne '638e863bc2ae3a24af631b9d0fd88f71eef44c02d6229fe52ae85a880caf9069'){Remove-Item $path -Force; throw 'SHA256 mismatch; installation stopped.'}; & $path -NoAdmx";
+const installer = "$ErrorActionPreference='Stop'; $s8Ref='adc144c8440b0fb87a51b1894fe53feea9310bc6'; $s8Dir=Join-Path $env:TEMP ('s8-'+[guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $s8Dir | Out-Null; try { if($PSVersionTable.PSVersion.Major -eq 5){[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12}; $s8Zip=Join-Path $s8Dir 'source.zip'; Invoke-WebRequest -UseBasicParsing -Uri ('https://github.com/enkayz/system8/archive/'+$s8Ref+'.zip') -OutFile $s8Zip; if((Get-FileHash -LiteralPath $s8Zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '998b46b28e0358bae495824f404660f8fadeab02cd4448331b9e72d608d12599'){throw 'SHA256 mismatch; installation stopped.'}; Expand-Archive -LiteralPath $s8Zip -DestinationPath $s8Dir; $s8Setup=Join-Path $s8Dir ('system8-'+$s8Ref+'/tools/s8/setup.ps1'); & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $s8Setup; if($LASTEXITCODE -ne 0){throw 'S8 setup failed.'}; $env:Path=\"$env:LOCALAPPDATA\\System8\\Standalone\\bin;$env:Path\"; & \"$env:LOCALAPPDATA\\System8\\Standalone\\bin\\s8.exe\" doctor } finally { Remove-Item -LiteralPath $s8Dir -Recurse -Force }";
 
 const tools: Tool[] = [
   { name: "m365", command: "s8m365 full", category: "Governance", description: "Tenant, user, role, licence, labels and sharing inventory with evidence output.", mode: "Microsoft Graph · read-only" },
@@ -149,8 +149,8 @@ function App() {
         </section>
 
         <section className="install" id="install" aria-labelledby="install-title">
-          <div><span className="section-index light">04</span><h2 id="install-title">One command.<br />A governed toolkit.</h2><p>Run in Windows PowerShell 5.1 or PowerShell 7. The bootstrap self-elevates for the machine-wide installation.</p></div>
-          <div className="terminal-card"><div className="terminal-bar"><span>PowerShell</span><span>machine install</span></div><code>{installer}</code><button onClick={() => copy(installer, "installer")}>{copied === "installer" ? "Copied to clipboard" : "Copy installer"}</button></div>
+          <div><span className="section-index light">04</span><h2 id="install-title">One command.<br />A governed toolkit.</h2><p>Run in Windows PowerShell 5.1 or PowerShell 7 on x64 Windows. This preview installs the isolated runtime and prompts for your public tenant/client IDs without administrator elevation. Native Windows acceptance remains pending.</p></div>
+          <div className="terminal-card"><div className="terminal-bar"><span>PowerShell</span><span>per-user M365 setup</span></div><code>{installer}</code><button onClick={() => copy(installer, "installer")}>{copied === "installer" ? "Copied to clipboard" : "Copy installer"}</button></div>
         </section>
 
         <section className="harness" id="harness" aria-labelledby="harness-title">
