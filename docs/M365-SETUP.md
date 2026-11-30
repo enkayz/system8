@@ -1,0 +1,45 @@
+# Per-user M365 setup on Windows
+
+Use the release's one-paste command in an ordinary Windows PowerShell 5.1 or PowerShell 7 session on x64 Windows. The command verifies the SHA256 of a specific source archive before it runs setup. Have the directory (tenant) ID and application (client) ID of your approved public client ready. Both are GUIDs. The account will sign in when it runs a script that needs Graph.
+
+## Install from an already verified source archive
+
+From the extracted repository root, run:
+
+```powershell
+& .\tools\s8\setup.ps1
+```
+
+To supply the two public IDs directly, set `$tenantId` and `$clientId` to their values in your shell, then run:
+
+```powershell
+& .\tools\s8\setup.ps1 -TenantId $tenantId -ClientId $clientId
+s8 doctor
+```
+
+For an offline installation check, use `-SkipConfigure` and `-CacheDirectory` with a folder containing `powershell.zip` and each of the five `Microsoft.Graph.*.nupkg` files named for the corresponding module. Setup checks each archive against the SHA256 recorded in the source's toolchain lock. The normal online path downloads these same pinned archives from the PowerShell release and PowerShell Gallery. The Windows .NET Framework 4.x x64 compiler builds the small command launcher locally.
+
+## Use the installed command
+
+```powershell
+s8 configure -TenantId $tenantId -ClientId $clientId
+s8 doctor
+s8 run m365 help
+s8 install m365-license-optimizer
+s8 run m365-license-optimizer help
+s8 run ".\Get-S8LicenseCapacity.ps1" -DeviceCode -OutputPath ".\license-capacity.json"
+```
+
+Download and review the example script before running the last command. A quoted local script path can include spaces. Arguments after that path go to the script. PowerShell's normal shell quoting applies, including single quotes for a literal argument containing spaces or metacharacters. In Command Prompt, use double quotes around such arguments.
+
+Setup enables `m365` initially. Use `s8 install <package>` to enable any other M365 package in the bundled catalogue, then `s8 run <package> help` for its command syntax. The versioned runtime exposes `S8.M365` 1.1.0 to scripts started with `s8 run`. The config file at `%LOCALAPPDATA%\System8\connection.json` contains the two public IDs. Use `s8 configure` to change them later.
+
+## Find or repair a release
+
+The standalone releases and command live under `%LOCALAPPDATA%\System8\Standalone`. Setup adds its `bin` directory to the current process and current user's PATH. If an existing terminal or a machine-wide S8 command resolves elsewhere, invoke the per-user command directly:
+
+```powershell
+& "$env:LOCALAPPDATA\System8\Standalone\bin\s8.exe" doctor
+```
+
+Repeat the release command to repair an incomplete setup. Setup reuses a matching healthy release and stages changed source separately. Once the pinned downloads, bundled entry points, and local runtime check succeed, an atomic selection file activates the new release. Setup stages any new connection IDs and publishes them after activation. If it detects a concurrent connection edit or the connection cannot be saved, it restores the previous release selection. Previous releases stay available to running processes. Doctor reports local runtime and module information and the configured public tenant and application IDs. Live tenant access requires a separate sign-in and read.

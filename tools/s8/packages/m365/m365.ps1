@@ -2,12 +2,18 @@
 param(
   [Parameter(Position=0)][ValidateSet('inventory','licenses','labels','sharing','full','doctor','help')][string]$Command='help',
   [string]$OutputPath=(Join-Path (Get-Location) ('s8-m365-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))),
+  [string]$TenantId,
+  [string]$ClientId,
+  [switch]$DeviceCode,
   [switch]$InstallDependencies,
   [switch]$NoHtml
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
+$sharedModule = Join-Path $PSScriptRoot 'S8.M365.psd1'
+if (-not (Test-Path -LiteralPath $sharedModule)) { $sharedModule = Join-Path $PSScriptRoot '../_shared/S8.M365.psd1' }
+Import-Module $sharedModule -Force -ErrorAction Stop
 if($PSVersionTable.PSVersion.Major -lt 5){throw 'PowerShell 5.1 or 7+ required.'}
 if($PSVersionTable.PSVersion.Major -eq 5){[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12}
 
@@ -21,18 +27,22 @@ function Ensure-Modules{
     Import-Module $module.Path -ErrorAction Stop
   }
 }
-function Connect-S8Graph{
+function Connect-ToolkitGraph {
   Ensure-Modules
-  $scopes=@('Directory.Read.All','User.Read.All','Group.Read.All','Organization.Read.All','Policy.Read.All','Sites.Read.All','Reports.Read.All','InformationProtectionPolicy.Read.All')
-  Connect-MgGraph -Scopes $scopes -NoWelcome | Out-Null
+  $requested = switch ($Command) {
+    'licenses' { @('LicenseAssignment.Read.All','User.Read.All') }
+    'inventory' { @('Directory.Read.All','AuditLog.Read.All','Organization.Read.All') }
+    'sharing' { @('Sites.Read.All','User.Read.All','Group.Read.All') }
+    'labels' { @('InformationProtectionPolicy.Read.All') }
+    default { @('Directory.Read.All','AuditLog.Read.All','User.Read.All','Group.Read.All','Organization.Read.All','Policy.Read.All','Sites.Read.All','Reports.Read.All','InformationProtectionPolicy.Read.All') }
+  }
+  $connection = @{ Scopes = $requested; DeviceCode = $DeviceCode }
+  if ($TenantId) { $connection.TenantId = $TenantId }
+  if ($ClientId) { $connection.ClientId = $ClientId }
+  $null = S8.M365\Connect-S8Graph @connection
 }
 function New-OutputRoot{New-Item -ItemType Directory -Path $OutputPath -Force|Out-Null}
-function Export-Data{
-  param([string]$Name,[object[]]$Data)
-  $json=Join-Path $OutputPath "$Name.json";$csv=Join-Path $OutputPath "$Name.csv"
-  @($Data)|ConvertTo-Json -Depth 12|Set-Content $json -Encoding UTF8
-  @($Data)|Export-Csv $csv -NoTypeInformation -Encoding UTF8
-}
+function Export-Data { param([string]$Name, $Data) S8.M365\Export-S8Data -OutputPath $OutputPath -Name $Name -Data @($Data) }
 function Write-HtmlReport{
   param([hashtable]$Sections)
   if($NoHtml){return}
@@ -44,17 +54,17 @@ body{background:#07090d;color:#dbe7ea;font:14px Segoe UI,Arial;margin:0;padding:
   $html|Set-Content (Join-Path $OutputPath 'report.html') -Encoding UTF8
 }
 function Get-Inventory{
-  $org=@(Get-MgOrganization -All | Select-Object Id,DisplayName,CreatedDateTime,VerifiedDomains)
-  $users=@(Get-MgUser -All -Property Id,DisplayName,UserPrincipalName,AccountEnabled,UserType,CreatedDateTime,AssignedLicenses,SignInActivity | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;UPN=$_.UserPrincipalName;Enabled=$_.AccountEnabled;Type=$_.UserType;Created=$_.CreatedDateTime;LicenseCount=@($_.AssignedLicenses).Count;LastSignIn=$_.SignInActivity.LastSignInDateTime}})
-  $groups=@(Get-MgGroup -All -Property Id,DisplayName,GroupTypes,SecurityEnabled,MailEnabled,Visibility,CreatedDateTime | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;Types=($_.GroupTypes -join ',');Security=$_.SecurityEnabled;Mail=$_.MailEnabled;Visibility=$_.Visibility;Created=$_.CreatedDateTime}})
-  $roles=@(Get-MgDirectoryRole -All | Select-Object Id,DisplayName,Description)
+  $org=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/organization' | Select-Object Id,DisplayName,CreatedDateTime,VerifiedDomains)
+  $users=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/users?$select=id,displayName,userPrincipalName,accountEnabled,userType,createdDateTime,assignedLicenses,signInActivity' | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;UPN=$_.UserPrincipalName;Enabled=$_.AccountEnabled;Type=$_.UserType;Created=$_.CreatedDateTime;LicenseCount=@($_.AssignedLicenses).Count;LastSignIn=if ($_.PSObject.Properties['SignInActivity'] -and $null -ne $_.SignInActivity -and $_.SignInActivity.PSObject.Properties['LastSignInDateTime']) { $_.SignInActivity.LastSignInDateTime } else { $null }}})
+  $groups=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$select=id,displayName,groupTypes,securityEnabled,mailEnabled,visibility,createdDateTime' | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;Types=($_.GroupTypes -join ',');Security=$_.SecurityEnabled;Mail=$_.MailEnabled;Visibility=$_.Visibility;Created=$_.CreatedDateTime}})
+  $roles=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/directoryRoles' | Select-Object Id,DisplayName,Description)
   Export-Data organization $org;Export-Data users $users;Export-Data groups $groups;Export-Data directory-roles $roles
   @{Organization=$org;Users=$users;Groups=$groups;'Directory roles'=$roles}
 }
 function Get-LicenseAssessment{
-  $skus=@(Get-MgSubscribedSku -All)
+  $skus=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/subscribedSkus')
   $rows=@($skus|ForEach-Object{[pscustomobject]@{SkuId=$_.SkuId;SkuPartNumber=$_.SkuPartNumber;Enabled=$_.PrepaidUnits.Enabled;Warning=$_.PrepaidUnits.Warning;Suspended=$_.PrepaidUnits.Suspended;Consumed=$_.ConsumedUnits;Available=([int]$_.PrepaidUnits.Enabled-[int]$_.ConsumedUnits);UtilizationPct=if($_.PrepaidUnits.Enabled){[math]::Round(100*$_.ConsumedUnits/$_.PrepaidUnits.Enabled,1)}else{0};CapabilityStatus=$_.CapabilityStatus}})
-  $users=@(Get-MgUser -All -Property Id,DisplayName,UserPrincipalName,AccountEnabled,UserType,AssignedLicenses | ForEach-Object{[pscustomobject]@{UPN=$_.UserPrincipalName;DisplayName=$_.DisplayName;Enabled=$_.AccountEnabled;Type=$_.UserType;SkuIds=(@($_.AssignedLicenses.SkuId)-join ';');LicenseCount=@($_.AssignedLicenses).Count}})
+  $users=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/users?$select=id,displayName,userPrincipalName,accountEnabled,userType,assignedLicenses' | ForEach-Object{[pscustomobject]@{UPN=$_.UserPrincipalName;DisplayName=$_.DisplayName;Enabled=$_.AccountEnabled;Type=$_.UserType;SkuIds=(@($_.AssignedLicenses | ForEach-Object { $_.SkuId })-join ';');LicenseCount=@($_.AssignedLicenses).Count}})
   $unlicensed=@($users|Where-Object{$_.Enabled -and $_.Type -eq 'Member' -and $_.LicenseCount -eq 0})
   $disabledLicensed=@($users|Where-Object{-not $_.Enabled -and $_.LicenseCount -gt 0})
   Export-Data license-skus $rows;Export-Data user-licenses $users;Export-Data unlicensed-enabled-users $unlicensed;Export-Data disabled-licensed-users $disabledLicensed
@@ -62,7 +72,7 @@ function Get-LicenseAssessment{
 }
 function Invoke-GraphBeta{
   param([string]$Uri)
-  Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject
+  [pscustomobject]@{ value = @(S8.M365\Get-S8GraphCollection -Uri $Uri) }
 }
 function Get-LabelAssessment{
   $labels=@();$policies=@();$errors=@()
@@ -74,16 +84,16 @@ function Get-LabelAssessment{
 }
 function Get-SharingAssessment{
   $sites=@();$errors=@()
-  try{$sites=@(Get-MgSite -All -Property Id,DisplayName,WebUrl,CreatedDateTime,LastModifiedDateTime | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;WebUrl=$_.WebUrl;Created=$_.CreatedDateTime;Modified=$_.LastModifiedDateTime}})}catch{$errors+=[pscustomobject]@{Area='Sites';Error=$_.Exception.Message}}
-  $guests=@(Get-MgUser -All -Filter "userType eq 'Guest'" -Property Id,DisplayName,UserPrincipalName,AccountEnabled,CreatedDateTime,ExternalUserState,ExternalUserStateChangeDateTime | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;UPN=$_.UserPrincipalName;Enabled=$_.AccountEnabled;Created=$_.CreatedDateTime;State=$_.ExternalUserState;StateChanged=$_.ExternalUserStateChangeDateTime}})
+  try{$sites=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/sites?$select=id,displayName,webUrl,createdDateTime,lastModifiedDateTime&$search=*' | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;WebUrl=$_.WebUrl;Created=$_.CreatedDateTime;Modified=$_.LastModifiedDateTime}})}catch{$errors+=[pscustomobject]@{Area='Sites';Error=$_.Exception.Message}}
+  $guests=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/users?$filter=userType%20eq%20%27Guest%27&$select=id,displayName,userPrincipalName,accountEnabled,createdDateTime,externalUserState,externalUserStateChangeDateTime' | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;UPN=$_.UserPrincipalName;Enabled=$_.AccountEnabled;Created=$_.CreatedDateTime;State=$_.ExternalUserState;StateChanged=$_.ExternalUserStateChangeDateTime}})
   $guestDomains=@($guests|ForEach-Object{if($_.UPN -match '#EXT#@'){($_.UPN -split '#EXT#@')[0] -replace '_','@'}else{$_.UPN}}|ForEach-Object{($_ -split '@')[-1]}|Group-Object|Sort-Object Count -Descending|ForEach-Object{[pscustomobject]@{Domain=$_.Name;GuestCount=$_.Count}})
-  $groups=@(Get-MgGroup -All -Property Id,DisplayName,Visibility,GroupTypes,MailEnabled,SecurityEnabled | Where-Object{$_.Visibility -in @('Public','Private')} | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;Visibility=$_.Visibility;Types=($_.GroupTypes -join ',');MailEnabled=$_.MailEnabled;SecurityEnabled=$_.SecurityEnabled}})
+  $groups=@(Get-S8GraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$select=id,displayName,visibility,groupTypes,mailEnabled,securityEnabled' | Where-Object{$_.Visibility -in @('Public','Private')} | ForEach-Object{[pscustomobject]@{Id=$_.Id;DisplayName=$_.DisplayName;Visibility=$_.Visibility;Types=($_.GroupTypes -join ',');MailEnabled=$_.MailEnabled;SecurityEnabled=$_.SecurityEnabled}})
   Export-Data sites $sites;Export-Data guests $guests;Export-Data guest-domains $guestDomains;Export-Data collaboration-groups $groups;Export-Data sharing-errors $errors
   @{Sites=$sites;Guests=$guests;'Guest domains'=$guestDomains;'Collaboration groups'=$groups;'Collection errors'=$errors}
 }
 function Invoke-Assessment{
   param([string]$Mode)
-  New-OutputRoot;Connect-S8Graph
+  New-OutputRoot;Connect-ToolkitGraph
   $sections=[ordered]@{}
   if($Mode -in @('inventory','full')){(Get-Inventory).GetEnumerator()|ForEach-Object{$sections[$_.Key]=$_.Value}}
   if($Mode -in @('licenses','full')){(Get-LicenseAssessment).GetEnumerator()|ForEach-Object{$sections[$_.Key]=$_.Value}}

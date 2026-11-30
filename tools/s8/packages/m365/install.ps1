@@ -9,6 +9,8 @@ New-Item -ItemType Directory -Path $dest,$bin -Force|Out-Null
 Copy-Item (Join-Path $source 'm365.ps1') (Join-Path $dest 'm365.ps1') -Force
 Copy-Item (Join-Path $source 'README.md') (Join-Path $dest 'README.md') -Force
 Copy-Item (Join-Path $source 'uninstall.ps1') (Join-Path $dest 'uninstall.ps1') -Force
+$shared = Join-Path $source '../_shared'
+foreach ($name in @('S8.M365.psm1','S8.M365.psd1')) { Copy-Item -LiteralPath (Join-Path $shared $name) -Destination $dest -Force }
 $cmd=Join-Path $bin 's8m365.cmd'
 @'
 @echo off

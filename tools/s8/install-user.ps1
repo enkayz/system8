@@ -95,8 +95,10 @@ try {
     $source = Split-Path $installer -Parent
     Copy-Item (Join-Path $source '*') $staging -Recurse -Force
 
-    $shared = Join-Path $expanded 'system8-main\tools\s8\packages\_shared\S8.M365.psm1'
-    if (Test-Path $shared -PathType Leaf) { Copy-Item -LiteralPath $shared -Destination $staging -Force }
+    foreach ($sharedName in @('S8.M365.psm1','S8.M365.psd1')) {
+        $shared = Join-Path $expanded (Join-Path 'system8-main/tools/s8/packages/_shared' $sharedName)
+        if (Test-Path $shared -PathType Leaf) { Copy-Item -LiteralPath $shared -Destination $staging -Force }
+    }
     $entry = Get-ChildItem $staging -Filter *.ps1 | Where-Object { $_.Name -notin @('install.ps1', 'uninstall.ps1') } | Select-Object -First 1
     if (-not $entry) { throw 'Package entry script was not found in the verified bundle.' }
     $entryName = $entry.Name

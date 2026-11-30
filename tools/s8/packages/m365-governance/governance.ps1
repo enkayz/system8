@@ -3,11 +3,17 @@ param(
   [Parameter(Position=0)][ValidateSet('entra','apps','ca','stale','teams','sharepoint','drift','full','doctor')][string]$Command='full',
   [string]$OutputPath=(Join-Path $PWD ('s8-m365-governance-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))),
   [int]$StaleDays=90,
+  [string]$TenantId,
+  [string]$ClientId,
+  [switch]$DeviceCode,
   [switch]$InstallDependencies
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
+$sharedModule = Join-Path $PSScriptRoot 'S8.M365.psd1'
+if (-not (Test-Path -LiteralPath $sharedModule)) { $sharedModule = Join-Path $PSScriptRoot '../_shared/S8.M365.psd1' }
+Import-Module $sharedModule -Force -ErrorAction Stop
 if($PSVersionTable.PSVersion.Major -lt 5){throw 'PowerShell 5.1 or 7+ required.'}
 if($PSVersionTable.PSVersion.Major -eq 5){[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12}
 
@@ -26,25 +32,20 @@ function Ensure-Modules{
     Import-Module $module.Path -Force
   }
 }
-function Connect-S8Graph{
+function Connect-ToolkitGraph {
   Ensure-Modules
-  $ctx=Get-MgContext -ErrorAction SilentlyContinue
-  if(-not $ctx){Connect-MgGraph -Scopes $Scopes -NoWelcome}
+  $requested = $Scopes
+  $connection = @{ Scopes = $requested; DeviceCode = $DeviceCode }
+  if ($TenantId) { $connection.TenantId = $TenantId }
+  if ($ClientId) { $connection.ClientId = $ClientId }
+  $null = S8.M365\Connect-S8Graph @connection
 }
-function Get-AllPages([string]$Uri){
-  $items=[Collections.Generic.List[object]]::new();$next=$Uri
-  while($next){$r=Invoke-MgGraphRequest -Method GET -Uri $next;if($r.value){foreach($x in $r.value){$items.Add($x)}}else{$items.Add($r)};$next=$r.'@odata.nextLink'}
-  @($items)
-}
-function Save-Data([string]$Name,$Data){
-  New-Item -ItemType Directory -Path $OutputPath -Force|Out-Null
-  $Data|ConvertTo-Json -Depth 20|Set-Content (Join-Path $OutputPath "$Name.json") -Encoding UTF8
-  if($Data -is [System.Collections.IEnumerable] -and -not($Data -is [string])){try{$Data|Export-Csv (Join-Path $OutputPath "$Name.csv") -NoTypeInformation -Encoding UTF8}catch{}}
-}
+function Get-AllPages([string]$Uri) { @(S8.M365\Get-S8GraphCollection -Uri $Uri) }
+function Save-Data { param([string]$Name, $Data) S8.M365\Export-S8Data -OutputPath $OutputPath -Name $Name -Data @($Data) }
 function Safe([scriptblock]$Action,[string]$Name){try{&$Action}catch{[pscustomobject]@{Collection=$Name;Error=$_.Exception.Message}}}
 
 function Get-EntraPosture{
-  $org=Invoke-MgGraphRequest GET 'https://graph.microsoft.com/v1.0/organization?$select=id,displayName,createdDateTime,tenantType,verifiedDomains,securityComplianceNotificationMails,securityComplianceNotificationPhones'
+  $org=[pscustomobject]@{value=@(Get-AllPages 'https://graph.microsoft.com/v1.0/organization?$select=id,displayName,createdDateTime,tenantType,verifiedDomains,securityComplianceNotificationMails,securityComplianceNotificationPhones')}
   $roles=Get-AllPages 'https://graph.microsoft.com/v1.0/directoryRoles?$expand=members'
   $admins=@();foreach($r in $roles){foreach($m in @($r.members)){$admins+=[pscustomobject]@{Role=$r.displayName;Member=$m.displayName;UPN=$m.userPrincipalName;Type=$m.'@odata.type'}}}
   $domains=@($org.value[0].verifiedDomains|%{[pscustomobject]@{Domain=$_.name;Default=$_.isDefault;Initial=$_.isInitial;Verified=$_.isVerified;Capabilities=($_.capabilities -join ',')}})
@@ -103,7 +104,7 @@ function Doctor{
 }
 
 if($Command -eq 'doctor'){Doctor;exit}
-Connect-S8Graph
+Connect-ToolkitGraph
 New-Item -ItemType Directory -Path $OutputPath -Force|Out-Null
 switch($Command){
  'entra'{Get-EntraPosture|Out-Null}
