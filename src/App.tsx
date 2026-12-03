@@ -149,7 +149,7 @@ function App() {
         </section>
 
         <section className="install" id="install" aria-labelledby="install-title">
-          <div><span className="section-index light">04</span><h2 id="install-title">One command.<br />A governed toolkit.</h2><p>Run in Windows PowerShell 5.1 or PowerShell 7 on x64 Windows. This preview installs the isolated runtime and prompts for your public tenant/client IDs without administrator elevation. Native Windows acceptance remains pending.</p></div>
+          <div><span className="section-index light">04</span><h2 id="install-title">One command.<br />A governed toolkit.</h2><p>Run in Windows PowerShell 5.1 or PowerShell 7 on x64 Windows. This preview installs the isolated runtime and prompts for your public tenant ID without administrator elevation. Native Windows acceptance remains pending.</p></div>
           <div className="terminal-card"><div className="terminal-bar"><span>PowerShell</span><span>per-user M365 setup</span></div><code>{installer}</code><button onClick={() => copy(installer, "installer")}>{copied === "installer" ? "Copied to clipboard" : "Copy installer"}</button></div>
         </section>
 

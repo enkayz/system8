@@ -184,7 +184,7 @@ function Install-S8Release {
                 Expand-S8Payload $module ($module.name + '.nupkg') $moduleDir $temp $CacheDirectory
                 if (-not [IO.File]::Exists((Join-Path $moduleDir ($module.name + '.psd1')))) { throw "Module manifest missing: $($module.name)" }
             }
-            $public = Join-Path $release 'Modules/S8.M365/1.1.0'
+            $public = Join-Path $release 'Modules/S8.M365/1.1.1'
             [void][IO.Directory]::CreateDirectory($public)
             $shared = Join-Path $toolsDir 'packages/_shared'
             foreach ($file in 'S8.M365.psm1','S8.M365.psd1') { Copy-Item -LiteralPath (Join-Path $shared $file) -Destination $public }
@@ -207,9 +207,11 @@ function Install-S8Release {
         if ($stagedConnection) {
             # The shared module supports the 5.1 bootstrap. Validate and write to
             # staging before either the active release or shared connection moves.
-            $manifest = Join-Path $release 'Modules/S8.M365/1.1.0/S8.M365.psd1'
+            $manifest = Join-Path $release 'Modules/S8.M365/1.1.1/S8.M365.psd1'
             $module = Import-Module -Name $manifest -PassThru -Scope Local
-            & $module { param($t,$c,$path) Set-S8Configuration -TenantId $t -ClientId $c -Path $path } $TenantId $ClientId $stagedConnection | Out-Null
+            $connectionArgs = @{TenantId = $TenantId; Path = $stagedConnection}
+            if (-not [string]::IsNullOrWhiteSpace($ClientId)) { $connectionArgs.ClientId = $ClientId }
+            & $module { param($settings) Set-S8Configuration @settings } $connectionArgs | Out-Null
         }
         if ($InstallLauncher) {
             Install-S8Launcher $Root $temp
@@ -259,21 +261,29 @@ function Install-S8Release {
     }
 }
 
+function Get-S8SetupConnection {
+    param([string]$TenantId, [string]$ClientId, [switch]$SkipConfigure)
+    if ($SkipConfigure) { return @{} }
+    if ([string]::IsNullOrWhiteSpace($TenantId)) { $TenantId = Read-Host 'Tenant (directory) ID' }
+    $settings = @{TenantId = $TenantId}
+    if (-not [string]::IsNullOrWhiteSpace($ClientId)) { $settings.ClientId = $ClientId }
+    foreach ($name in $settings.Keys) {
+        $guid = [guid]::Empty
+        if (-not [guid]::TryParseExact($settings[$name],'D',[ref]$guid) -or $guid -eq [guid]::Empty) {
+            throw "$name must be a non-empty GUID in standard hyphenated form."
+        }
+    }
+    $settings
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     $arch = $env:PROCESSOR_ARCHITEW6432
     if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
     if ([Environment]::OSVersion.Platform -ne 'Win32NT' -or $arch -ne 'AMD64') { throw 'Standalone setup requires x64 Windows.' }
     if ($PSVersionTable.PSVersion -lt [version]'5.1') { throw 'Windows PowerShell 5.1 or later is required.' }
     if ($PSVersionTable.PSVersion.Major -eq 5) { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }
-    if (-not $SkipConfigure) {
-        if (-not $TenantId) { $TenantId = Read-Host 'Tenant (directory) ID' }
-        if (-not $ClientId) { $ClientId = Read-Host 'Application (client) ID' }
-        foreach ($value in $TenantId,$ClientId) {
-            $guid = [guid]::Empty
-            if (-not [guid]::TryParseExact($value,'D',[ref]$guid) -or $guid -eq [guid]::Empty) { throw 'Tenant and application IDs must be non-empty GUIDs in standard hyphenated form.' }
-        }
-    } else { $TenantId = $null; $ClientId = $null }
+    $settings = Get-S8SetupConnection -TenantId $TenantId -ClientId $ClientId -SkipConfigure:$SkipConfigure
     $root = Join-Path $env:LOCALAPPDATA 'System8/Standalone'
-    $release = Install-S8Release -SourceRoot $SourceRoot -Root $root -CacheDirectory $CacheDirectory -InstallLauncher -TenantId $TenantId -ClientId $ClientId
+    $release = Install-S8Release -SourceRoot $SourceRoot -Root $root -CacheDirectory $CacheDirectory -InstallLauncher @settings
     Write-Host "Installed per-user S8 in $release. Run s8 doctor in this shell."
 }

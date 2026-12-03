@@ -65,13 +65,14 @@ function Get-S8Configuration {
     # Count raw member names because ConvertFrom-Json can collapse duplicate keys.
     $memberCount = [regex]::Matches($raw, '"(?:[^"\\]|\\.)*"\s*:').Count
     $keys = @($configuration.PSObject.Properties | ForEach-Object -MemberName Name)
-    if ($memberCount -ne 2 -or $keys.Count -ne 2 -or 'TenantId' -cnotin $keys -or 'ClientId' -cnotin $keys) {
-        throw 'The S8 connection configuration must contain only TenantId and ClientId.'
+    $otherKeys = @($keys | Where-Object { $_ -cnotin @('TenantId', 'ClientId') })
+    if ($memberCount -ne $keys.Count -or 'TenantId' -cnotin $keys -or $otherKeys.Count) {
+        throw 'The S8 connection configuration must contain TenantId and may contain ClientId.'
     }
 
     [pscustomobject]@{
         TenantId = ConvertTo-S8ConnectionId $configuration.TenantId 'TenantId'
-        ClientId = ConvertTo-S8ConnectionId $configuration.ClientId 'ClientId'
+        ClientId = if ('ClientId' -cin $keys) { ConvertTo-S8ConnectionId $configuration.ClientId 'ClientId' }
     }
 }
 
@@ -79,20 +80,22 @@ function Set-S8Configuration {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$TenantId,
-        [Parameter(Mandatory)][string]$ClientId,
+        [string]$ClientId,
         [ValidateNotNullOrEmpty()][string]$Path = (Get-S8ConfigurationPath)
     )
 
-    $configuration = [pscustomobject]@{
+    $settings = [ordered]@{
         TenantId = ConvertTo-S8ConnectionId $TenantId 'TenantId'
-        ClientId = ConvertTo-S8ConnectionId $ClientId 'ClientId'
+    }
+    if ($PSBoundParameters.ContainsKey('ClientId')) {
+        $settings.ClientId = ConvertTo-S8ConnectionId $ClientId 'ClientId'
     }
     $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $directory = [IO.Path]::GetDirectoryName($file)
     [void][IO.Directory]::CreateDirectory($directory)
     $temporary = Join-Path $directory ".s8-connection-$([guid]::NewGuid().ToString('N')).tmp"
     try {
-        [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $configuration))
+        [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $settings))
         if ([IO.File]::Exists($file)) {
             [IO.File]::Replace($temporary, $file, [NullString]::Value)
         }
@@ -103,7 +106,10 @@ function Set-S8Configuration {
     finally {
         [IO.File]::Delete($temporary)
     }
-    $configuration
+    [pscustomobject]@{
+        TenantId = $settings.TenantId
+        ClientId = $settings['ClientId']
+    }
 }
 
 function Get-S8GraphAuthentication {
@@ -179,17 +185,17 @@ function Connect-S8Graph {
 
     $explicitTenant = $PSBoundParameters.ContainsKey('TenantId')
     $explicitClient = $PSBoundParameters.ContainsKey('ClientId')
-    if ($explicitTenant -ne $explicitClient) { throw 'Specify TenantId and ClientId together.' }
+    if ($explicitClient -and -not $explicitTenant) { throw 'Specifying ClientId requires specifying TenantId.' }
 
     $configuration = if ($explicitTenant) {
         @{
             TenantId = ConvertTo-S8ConnectionId $TenantId 'TenantId'
-            ClientId = ConvertTo-S8ConnectionId $ClientId 'ClientId'
+            ClientId = if ($explicitClient) { ConvertTo-S8ConnectionId $ClientId 'ClientId' }
         }
     }
     else { Get-S8Configuration }
     if ($DeviceCode -and -not $configuration) {
-        throw 'Device-code sign-in requires TenantId and ClientId in parameters or saved configuration.'
+        throw 'Device-code sign-in requires TenantId in parameters or saved configuration.'
     }
 
     $parameters = @{
@@ -202,36 +208,65 @@ function Connect-S8Graph {
     $expected = @{ ContextScope = 'Process'; Environment = 'Global'; AuthType = 'Delegated' }
     if ($configuration) {
         $parameters.TenantId = $expected.TenantId = $configuration.TenantId
-        $parameters.ClientId = $expected.ClientId = $configuration.ClientId
+        if ($configuration.ClientId) {
+            $parameters.ClientId = $expected.ClientId = $configuration.ClientId
+        }
     }
+    $usesDefaultClient = -not $parameters.ContainsKey('ClientId')
     if ($DeviceCode) {
         $parameters.UseDeviceCode = $true
         $expected.TokenCredentialType = 'DeviceCode'
+    }
+    elseif ($usesDefaultClient) {
+        $expected.TokenCredentialType = 'InteractiveBrowser'
     }
 
     $graph = Get-S8GraphAuthentication
     $getContext = $graph.ExportedCommands['Get-MgContext']
     $disconnect = $graph.ExportedCommands['Disconnect-MgGraph']
     $context = & $getContext
-    # Without configured IDs the launcher needs a fresh, interactive account selection.
-    if (-not $configuration -or -not (Test-S8GraphContext $context $expected $Scopes)) {
+
+    $canReuse = $null -ne $configuration
+    if ($usesDefaultClient) {
+        # Only a tenant-bound session that S8 established with the SDK default is reusable.
+        $canReuse = $canReuse -and $script:S8GraphBinding -and $script:S8GraphBinding.DefaultClient -and
+            $script:S8GraphBinding.Expected.TenantId -eq $configuration.TenantId
+        if ($canReuse) { $expected.ClientId = $script:S8GraphBinding.Expected.ClientId }
+    }
+
+    if (-not $canReuse -or -not (Test-S8GraphContext $context $expected $Scopes)) {
+        $script:S8GraphBinding = $null
         if ($context) { & $disconnect -ErrorAction Stop | Out-Null }
 
         $connect = $graph.ExportedCommands['Connect-MgGraph']
         # Graph writes the device login prompt to its output stream.
         & $connect @parameters | Out-Host
         $context = & $getContext
-        if (-not (Test-S8GraphContext $context $expected $Scopes)) {
+
+        try {
+            if (-not (Test-S8GraphContext $context $expected $Scopes)) {
+                throw 'The Graph context does not match the requested tenant, application, sign-in type, or scopes.'
+            }
+            if ($usesDefaultClient) {
+                $selectedClient = $context.PSObject.Properties['ClientId']
+                if ($null -eq $selectedClient) { throw 'The Graph context did not return a ClientId.' }
+                $expected.ClientId = ConvertTo-S8ConnectionId $selectedClient.Value 'Graph context ClientId'
+            }
+        }
+        catch {
             if ($context) { & $disconnect -ErrorAction Stop | Out-Null }
-            throw 'The Graph context does not match the requested tenant, application, sign-in type, or scopes.'
+            throw
         }
     }
 
     if (-not $configuration) {
         $expected.TenantId = [string]$context.TenantId
-        $expected.ClientId = [string]$context.ClientId
     }
-    $script:S8GraphBinding = @{ Expected = $expected; Scopes = $Scopes.Clone() }
+    $script:S8GraphBinding = @{
+        Expected = $expected
+        Scopes = $Scopes.Clone()
+        DefaultClient = $null -ne $configuration -and $usesDefaultClient
+    }
     $context
 }
 

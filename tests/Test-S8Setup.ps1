@@ -29,6 +29,17 @@ function Expect-Failure($Action, $Pattern) {
     throw "Expected failure matching $Pattern"
 }
 try {
+    & {
+        $asked = [Collections.Generic.List[string]]::new()
+        $promptTenant = [guid]::NewGuid().ToString()
+        function Read-Host($Prompt) { $asked.Add($Prompt); $promptTenant }
+        $settings = Get-S8SetupConnection
+        Assert ($asked.Count -eq 1 -and $asked[0] -match 'tenant' -and $settings.Count -eq 1 -and $settings.TenantId -eq $promptTenant) 'Default setup should prompt only for the tenant.'
+        $skipped = Get-S8SetupConnection -SkipConfigure
+        Assert ($skipped.Count -eq 0 -and $asked.Count -eq 1) 'SkipConfigure should omit prompts and configuration.'
+        $explicit = Get-S8SetupConnection -TenantId $promptTenant -ClientId ' '
+        Assert ($explicit.Count -eq 1 -and $asked.Count -eq 1) 'Blank optional client IDs should use the SDK default.'
+    }
     [void][IO.Directory]::CreateDirectory($assets)
     foreach ($dir in 'dashboard','manifests','packages/_shared','packages/m365') {
         [void][IO.Directory]::CreateDirectory((Join-Path $toolsDir $dir))
@@ -49,13 +60,21 @@ try {
     $lock | ConvertTo-Json -Depth 5 | Set-Content $lockPath
     '{"packages":[{"name":"m365"}]}' | Set-Content (Join-Path $toolsDir 'manifests/stable.json')
     $fixtureModule = Join-Path $toolsDir 'packages/_shared'
-    "@{RootModule='S8.M365.psm1';ModuleVersion='1.1.0'}" | Set-Content (Join-Path $fixtureModule 'S8.M365.psd1')
+    "@{RootModule='S8.M365.psm1';ModuleVersion='1.1.1'}" | Set-Content (Join-Path $fixtureModule 'S8.M365.psd1')
     @'
-function Get-FixtureVersion { "1.1.0" }
-function Get-S8Configuration([string]$Path) { Get-Content $Path -Raw | ConvertFrom-Json }
+function Get-FixtureVersion { "1.1.1" }
+function Get-S8Configuration([string]$Path) {
+    $saved = Get-Content $Path -Raw | ConvertFrom-Json -AsHashtable
+    [pscustomobject]@{TenantId=$saved['TenantId'];ClientId=$saved['ClientId']}
+}
 function Set-S8Configuration([string]$TenantId,[string]$ClientId,[string]$Path = (Join-Path $env:LOCALAPPDATA 'System8/connection.json')) {
-    if ($TenantId -notmatch '^[a-f0-9]{8}-' -or $ClientId -notmatch '^[a-f0-9]{8}-') { throw 'Expected hyphenated IDs.' }
-    @{TenantId=$TenantId;ClientId=$ClientId} | ConvertTo-Json | Set-Content -LiteralPath $Path
+    if ($TenantId -notmatch '^[a-f0-9]{8}-') { throw 'Expected a hyphenated tenant ID.' }
+    $saved = @{TenantId=$TenantId}
+    if ($PSBoundParameters.ContainsKey('ClientId')) {
+        if ($ClientId -notmatch '^[a-f0-9]{8}-') { throw 'Setup supplied an empty or malformed custom client ID.' }
+        $saved.ClientId = $ClientId
+    }
+    $saved | ConvertTo-Json | Set-Content -LiteralPath $Path
 }
 '@ | Set-Content (Join-Path $fixtureModule 'S8.M365.psm1')
     'Import-Module (Join-Path $PSScriptRoot "S8.M365.psd1"); "package help"' | Set-Content (Join-Path $toolsDir 'packages/m365/m365.ps1')
@@ -64,7 +83,11 @@ function Set-S8Configuration([string]$TenantId,[string]$ClientId,[string]$Path =
     function Test-S8Candidate($Release) {
         Assert (Test-Path (Join-Path $Release 'PowerShell/pwsh.exe')) 'Missing staged executable'
     }
-    $first = Install-S8Release -SourceRoot $source -Root $root -CacheDirectory $assets
+    $connection = Join-Path $env:LOCALAPPDATA 'System8/connection.json'
+    $defaultTenant = [guid]::NewGuid().ToString()
+    $first = Install-S8Release -SourceRoot $source -Root $root -CacheDirectory $assets -TenantId $defaultTenant
+    $initial = Get-Content -LiteralPath $connection -Raw | ConvertFrom-Json -AsHashtable
+    Assert ($initial.Count -eq 1 -and $initial.TenantId -eq $defaultTenant) 'Tenant-only setup should save only the tenant ID.'
     $again = Install-S8Release -SourceRoot $source -Root $root -CacheDirectory $assets
     Assert ($first -eq $again) 'Identical source should reuse its verified release.'
     $active = Join-Path $root 'active.txt'
@@ -90,13 +113,12 @@ function Set-S8Configuration([string]$TenantId,[string]$ClientId,[string]$Path =
     $tenantA = [guid]::NewGuid().ToString()
     $tenantB = [guid]::NewGuid().ToString()
     $publicClient = [guid]::NewGuid().ToString()
-    $connection = Join-Path $env:LOCALAPPDATA 'System8/connection.json'
     & $ps -NoProfile -File (Join-Path $first 's8-user.ps1') configure -TenantId $tenantA -ClientId $publicClient
     Assert ($LASTEXITCODE -eq 0) 'Could not seed fixture connection A.'
     $oldBytes = [IO.File]::ReadAllText($connection)
     $failureResults = & {
         function Set-S8ActiveFile($Candidate,$Destination) { throw 'Injected activation failure.' }
-        Expect-Failure { Install-S8Release $source $root $assets -TenantId $tenantB -ClientId $publicClient } 'Injected activation failure'
+        Expect-Failure { Install-S8Release $source $root $assets -TenantId $tenantB } 'Injected activation failure'
         $previousSurvived = [IO.File]::ReadAllText($connection) -ceq $oldBytes
         $oldActive = [IO.File]::ReadAllText($active) -eq (Split-Path $first -Leaf)
         $previousLocal = $env:LOCALAPPDATA
@@ -120,7 +142,7 @@ function Set-S8Configuration([string]$TenantId,[string]$ClientId,[string]$Path =
                 @{TenantId=$otherTenant;ClientId=$publicClient} | ConvertTo-Json | Set-Content -LiteralPath $connection
             }
         }
-        Expect-Failure { Install-S8Release $source $root $assets -TenantId $tenantB -ClientId $publicClient } 'connection changed'
+        Expect-Failure { Install-S8Release $source $root $assets -TenantId $tenantB } 'connection changed'
     }
     Assert ([IO.File]::ReadAllText($active) -eq (Split-Path $first -Leaf)) 'A concurrent configuration update left the candidate active.'
     Assert ((Get-Content $connection -Raw | ConvertFrom-Json).TenantId -eq $otherTenant) 'Failed setup overwrote a concurrent configuration update.'
@@ -135,12 +157,12 @@ function Set-S8Configuration([string]$TenantId,[string]$ClientId,[string]$Path =
     $example = Join-Path $work 'example with spaces.ps1'
     @'
 param([string]$Label,[switch]$Show)
-Import-Module S8.M365 -RequiredVersion 1.1.0 -ErrorAction Stop
+Import-Module S8.M365 -RequiredVersion 1.1.1 -ErrorAction Stop
 [pscustomobject]@{ Label=$Label; Show=[bool]$Show; Version=(Get-FixtureVersion); Root=$env:S8_TOOLCHAIN_ROOT; ModulePath=$env:PSModulePath } | ConvertTo-Json -Compress
 '@ | Set-Content $example
     $label = 'quoted "value" & x | y (z)'
     $data = & $ps -NoProfile -File $runner run $example -Label $label -Show | ConvertFrom-Json
-    Assert ($LASTEXITCODE -eq 0 -and $data.Label -ceq $label -and $data.Show -and $data.Version -eq '1.1.0' -and $data.Root -eq $second) 'Runner lost named arguments, switch, or isolated module.'
+    Assert ($LASTEXITCODE -eq 0 -and $data.Label -ceq $label -and $data.Show -and $data.Version -eq '1.1.1' -and $data.Root -eq $second) 'Runner lost named arguments, switch, or isolated module.'
     $expectedPath = (Join-Path $second 'Modules') + [IO.Path]::PathSeparator + (Join-Path $PSHOME 'Modules')
     Assert ($data.ModulePath -ceq $expectedPath) 'Example process reintroduced ambient PowerShell module directories.'
     & $ps -NoProfile -File $runner install m365
@@ -159,8 +181,21 @@ Import-Module S8.M365 -RequiredVersion 1.1.0 -ErrorAction Stop
     & $ps -NoProfile -File $runner run $example
     Assert ($LASTEXITCODE -eq 17) 'Script exit status was lost.'
     $out = & $ps -NoProfile -File $runner doctor
-    Assert ($LASTEXITCODE -eq 0 -and ($out -join ' ') -match '1.1.0') 'Doctor failed to report installed module.'
+    Assert ($LASTEXITCODE -eq 0 -and ($out -join ' ') -match '1.1.1') 'Doctor failed to report installed module.'
     Assert (($out -join ' ') -match $tenant -and ($out -join ' ') -match $client) 'Doctor should report the configured tenant and client.'
+    $customDoctor = $out -join ' '
+    & $ps -NoProfile -NonInteractive -File $runner configure -TenantId $tenant
+    Assert ($LASTEXITCODE -eq 0) 'Tenant-only CLI configuration failed.'
+    $stored = Get-Content -LiteralPath $connection -Raw | ConvertFrom-Json -AsHashtable
+    Assert ($stored.Count -eq 1 -and $stored.TenantId -eq $tenant) 'Switching to SDK default should remove the saved custom client ID.'
+    Assert ($customDoctor -match 'custom') 'Doctor should identify the selected custom application.'
+    $out = & $ps -NoProfile -File $runner doctor
+    Assert ($LASTEXITCODE -eq 0 -and ($out -join ' ') -match 'SDK default' -and ($out -join ' ') -notmatch $client) 'Doctor should report SDK default without a custom client ID.'
+    $null = & $ps -NoProfile -NonInteractive -File $runner configure -ClientId $client 2>&1
+    Assert ($LASTEXITCODE -ne 0) 'Client-only CLI configuration should fail.'
+    $unchanged = Get-Content -LiteralPath $connection -Raw | ConvertFrom-Json -AsHashtable
+    Assert ($unchanged.Count -eq 1 -and $unchanged.TenantId -eq $tenant) 'Rejected CLI configuration altered the saved tenant.'
+    Write-Output 'PASS tenant-only setup, custom app compatibility, custom-to-default configuration, doctor modes and rejection of client-only configuration.'
     Remove-Item (Join-Path $second 'invoke-user.ps1')
     $null = & $ps -NoProfile -File $runner doctor 2>&1
     Assert ($LASTEXITCODE -ne 0) 'Doctor accepted a release without its execution wrapper.'

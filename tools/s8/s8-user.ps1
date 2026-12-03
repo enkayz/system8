@@ -16,13 +16,7 @@ function Get-PackageEntry([string]$Name) {
     if (-not [IO.File]::Exists($entry)) { throw "Unknown bundled package: $Name" }
     $entry
 }
-function Set-Connection {
-    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId)
-    Import-Module S8.M365 -RequiredVersion 1.1.0
-    Set-S8Configuration -TenantId $TenantId -ClientId $ClientId | Out-Null
-    Write-Output 'Saved the tenant and application IDs for this user.'
-}
-if (-not $args.Count) { throw 'Usage: s8 install <package> | configure -TenantId <GUID> -ClientId <GUID> | doctor | run <script.ps1 or installed package> [arguments]' }
+if (-not $args.Count) { throw 'Usage: s8 install <package> | configure -TenantId <GUID> [-ClientId <GUID>] | doctor | run <script.ps1 or installed package> [arguments]' }
 switch ($args[0]) {
     'install' {
         if ($args.Count -ne 2) { throw 'Usage: s8 install <package>' }
@@ -33,16 +27,20 @@ switch ($args[0]) {
         Write-Output "Installed $name for this user. Run s8 run $name help."
     }
     'configure' {
-        if ($args.Count -ne 5) { throw 'Usage: s8 configure -TenantId <GUID> -ClientId <GUID>' }
+        if ($args.Count -notin 3,5) { throw 'Usage: s8 configure -TenantId <GUID> [-ClientId <GUID>]' }
         $ids = @{}
         for ($i = 1; $i -lt $args.Count; $i += 2) {
             $name = [string]$args[$i]
             if ($name -notin '-TenantId','-ClientId' -or $ids.ContainsKey($name.Substring(1))) {
-                throw 'Specify one -TenantId and one -ClientId.'
+                throw 'Specify -TenantId and optionally one -ClientId.'
             }
             $ids[$name.Substring(1)] = $args[$i+1]
         }
-        Set-Connection @ids
+        if (-not $ids.ContainsKey('TenantId')) { throw 'A tenant ID is required. Use s8 configure -TenantId <GUID>.' }
+        if ([string]::IsNullOrWhiteSpace($ids['ClientId'])) { $ids.Remove('ClientId') }
+        Import-Module S8.M365 -RequiredVersion 1.1.1
+        Set-S8Configuration @ids | Out-Null
+        Write-Output 'Saved the Microsoft 365 connection for this user.'
     }
     'doctor' {
         if ($args.Count -ne 1) { throw 'Usage: s8 doctor' }
@@ -60,16 +58,18 @@ switch ($args[0]) {
                 if (-not [IO.File]::Exists((Join-Path (Split-Path $entry) $file))) { throw "Missing $file for $name." }
             }
         }
-        $s8 = Import-Module S8.M365 -RequiredVersion 1.1.0 -PassThru
+        $s8 = Import-Module S8.M365 -RequiredVersion 1.1.1 -PassThru
         $config = Join-Path $env:LOCALAPPDATA 'System8/connection.json'
         $tenant = $null
         $client = $null
+        $application = $null
         $status = 'Unconfigured'
         if ([IO.File]::Exists($config)) {
             try {
                 $saved = Get-S8Configuration -Path $config
                 $tenant = $saved.TenantId
                 $client = $saved.ClientId
+                $application = if ($client) { 'Custom application' } else { 'Microsoft Graph PowerShell SDK default' }
                 $status = 'Configured'
             } catch { $status = 'Invalid configuration. Run s8 configure.' }
         }
@@ -79,6 +79,7 @@ switch ($args[0]) {
             SharedModule = $s8.Version.ToString()
             Toolchain = $PSScriptRoot
             Connection = $status
+            Application = $application
             TenantId = $tenant
             ClientId = $client
         }

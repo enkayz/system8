@@ -33,6 +33,7 @@ function Test-Case {
 $script:Passes = 0
 $script:Failures = [Collections.Generic.List[string]]::new()
 $tenantId = '90000000-0000-0000-0000-000000000001'
+$sdkClientId = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
 $clientId = 'a0000000-0000-0000-0000-000000000002'
 $otherTenant = 'b0000000-0000-0000-0000-000000000003'
 $otherClient = 'c0000000-0000-0000-0000-000000000004'
@@ -65,6 +66,7 @@ try {
         Responses = @{}
         Endless = $false
         SwitchTenantAfterRequest = $null
+        SwitchClientAfterRequest = $null
         GrantedScopesAfterRequest = $null
     }
 
@@ -133,6 +135,9 @@ function Invoke-MgGraphRequest {
     }
     if ($global:S8ModuleTest.GrantedScopesAfterRequest) {
         $global:S8ModuleTest.Context.Scopes = $global:S8ModuleTest.GrantedScopesAfterRequest
+    }
+    if ($global:S8ModuleTest.SwitchClientAfterRequest) {
+        $global:S8ModuleTest.Context.ClientId = $global:S8ModuleTest.SwitchClientAfterRequest
     }
     $response
 }
@@ -312,7 +317,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
 
     Test-Case 'the manifest exposes the versioned public module' {
         $module = Get-Module -Name S8.M365
-        Assert-True ($module.Version -eq [version]'1.1.0') 'Expected module version 1.1.0.'
+        Assert-True ($module.Version -eq [version]'1.1.1') 'Expected module version 1.1.1.'
         $commands = @(
             'Complete-S8Run', 'Connect-S8Graph', 'Export-S8Data', 'Get-S8Configuration',
             'Get-S8Fixture', 'Get-S8GraphCollection', 'Initialize-S8Runtime',
@@ -337,6 +342,22 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
         Assert-True ((Get-S8Configuration -Path $path).TenantId -eq $otherTenant) 'An invalid update modified the previous configuration.'
     }
 
+    Test-Case 'saving only a tenant removes a previously configured custom client' {
+        $path = Join-Path $temp 'config/default-client.json'
+        Set-S8Configuration -Path $path -TenantId $tenantId -ClientId $clientId | Out-Null
+        $configured = Set-S8Configuration -Path $path -TenantId $otherTenant.ToUpperInvariant()
+        Assert-True ($configured.TenantId -ceq $otherTenant -and $null -eq $configured.ClientId) 'Expected normalized tenant-only configuration.'
+        $raw = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        Assert-True ((($raw.PSObject.Properties.Name | Sort-Object) -join ',') -ceq 'TenantId') 'The default configuration should store only TenantId.'
+        $saved = Get-S8Configuration -Path $path
+        Assert-True ($saved.TenantId -ceq $otherTenant -and $null -eq $saved.ClientId) 'Expected tenant and null client from the saved configuration.'
+
+        foreach ($invalidClient in @('', $null, 'bogus', '00000000-0000-0000-0000-000000000000')) {
+            Assert-Rejected { Set-S8Configuration -Path $path -TenantId $tenantId -ClientId $invalidClient } 'ClientId.*GUID'
+            Assert-True ((Get-S8Configuration -Path $path).TenantId -ceq $otherTenant) 'An invalid client modified the existing configuration.'
+        }
+    }
+
     Test-Case 'configuration rejects extra or malformed fields' {
         $path = Join-Path $temp 'malformed.json'
         $documents = @(
@@ -345,7 +366,11 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
             '{"TenantId":"90000000-0000-0000-0000-000000000001","ClientId":"a0000000-0000-0000-0000-000000000002","AccessToken":"synthetic"}',
             '{"TenantId":"90000000-0000-0000-0000-000000000001","ClientId":["a0000000-0000-0000-0000-000000000002"]}',
             '[{"TenantId":"90000000-0000-0000-0000-000000000001","ClientId":"a0000000-0000-0000-0000-000000000002"}]',
-            '{"TenantId":"90000000-0000-0000-0000-000000000001"}',
+            '{}',
+            '{"ClientId":"a0000000-0000-0000-0000-000000000002"}',
+            '{"TenantId":"90000000-0000-0000-0000-000000000001","ClientId":null}',
+            '{"TenantId":"90000000-0000-0000-0000-000000000001","ClientId":""}',
+            '{"TenantId":"90000000-0000-0000-0000-000000000001","TenantId":"90000000-0000-0000-0000-000000000001"}',
             '{"TenantId":"unknown-value","TenantId":"90000000-0000-0000-0000-000000000001","ClientId":"a0000000-0000-0000-0000-000000000002"}',
             '{"TenantId":" 90000000-0000-0000-0000-000000000001 ","ClientId":"a0000000-0000-0000-0000-000000000002"}',
             '{'
@@ -393,6 +418,64 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
         Assert-True ($context.TenantId -eq $tenantId -and $context.ClientId -eq $clientId) 'Expected a context for the requested tenant and application.'
         Connect-S8Graph -Scopes $scopes -TenantId $tenantId -ClientId $clientId -DeviceCode | Out-Null
         Assert-True ($global:S8ModuleTest.Connects.Count -eq 1) 'Expected reuse of the matching process-bound context.'
+    }
+
+    Test-Case 'tenant-only device sign-in chooses the SDK default and reuses only the bound client' {
+        $global:S8ModuleTest.Context = [pscustomobject]@{
+            TenantId = $tenantId
+            ClientId = $otherClient
+            ContextScope = 'Process'
+            Environment = 'Global'
+            AuthType = 'Delegated'
+            TokenCredentialType = 'DeviceCode'
+            Scopes = $scopes
+        }
+        $global:S8ModuleTest.Connects.Clear()
+        $global:S8ModuleTest.Disconnects = 0
+
+        $context = Connect-S8Graph -Scopes $scopes -TenantId $tenantId -DeviceCode
+        $call = $global:S8ModuleTest.Connects[0]
+        Assert-True ($global:S8ModuleTest.Connects.Count -eq 1 -and $global:S8ModuleTest.Disconnects -eq 1) 'The ambient custom context should be replaced by a fresh default connection.'
+        Assert-True ($call.TenantId -eq $tenantId -and $call.ContextScope -eq 'Process' -and $call.UseDeviceCode.IsPresent) 'The SDK must receive the tenant, process scope, and device-code option.'
+        Assert-True (-not $call.ContainsKey('ClientId')) 'The default application should be selected by the SDK.'
+        Assert-True ($context.TenantId -eq $tenantId -and $context.ClientId -eq $sdkClientId) 'Expected the SDK-selected client in the validated context.'
+
+        Connect-S8Graph -Scopes $scopes -TenantId $tenantId -DeviceCode | Out-Null
+        Assert-True ($global:S8ModuleTest.Connects.Count -eq 1) 'The same validated default connection should be reusable.'
+
+        $global:S8ModuleTest.Context.ClientId = $otherClient
+        $context = Connect-S8Graph -Scopes $scopes -TenantId $tenantId -DeviceCode
+        Assert-True ($global:S8ModuleTest.Connects.Count -eq 2 -and $global:S8ModuleTest.Disconnects -eq 2 -and $context.ClientId -eq $sdkClientId) 'A changed client must trigger a fresh SDK default connection.'
+    }
+
+    Test-Case 'a tenant-only sign-in rejects an invalid SDK-selected client or incorrect context' {
+        $overrides = @(
+            @{ ClientId = $null }, @{ ClientId = 'not-a-client' },
+            @{ ClientId = '00000000-0000-0000-0000-000000000000' },
+            @{ TenantId = $otherTenant }, @{ ContextScope = 'CurrentUser' },
+            @{ Environment = 'USGov' }, @{ AuthType = 'AppOnly' },
+            @{ TokenCredentialType = 'InteractiveBrowser' }, @{ Scopes = @('User.Read') }
+        )
+        foreach ($override in $overrides) {
+            $global:S8ModuleTest.Context = $null
+            $global:S8ModuleTest.Disconnects = 0
+            $global:S8ModuleTest.Overrides = $override
+            try {
+                Assert-Rejected { Connect-S8Graph -Scopes $scopes -TenantId $tenantId -DeviceCode } 'Graph context'
+                Assert-True ($global:S8ModuleTest.Disconnects -eq 1 -and $null -eq $global:S8ModuleTest.Context) 'The invalid SDK default context must be disconnected.'
+            }
+            finally { $global:S8ModuleTest.Overrides = @{} }
+        }
+    }
+
+    Test-Case 'an interactive tenant-only sign-in replaces a device-code context' {
+        $global:S8ModuleTest.Context = $null
+        Connect-S8Graph -Scopes $scopes -TenantId $tenantId -DeviceCode | Out-Null
+        $global:S8ModuleTest.Connects.Clear()
+        $global:S8ModuleTest.Disconnects = 0
+        $context = Connect-S8Graph -Scopes $scopes -TenantId $tenantId
+        Assert-True ($global:S8ModuleTest.Connects.Count -eq 1 -and $global:S8ModuleTest.Disconnects -eq 1) 'An interactive sign-in must replace the incompatible device-code context.'
+        Assert-True ($context.TokenCredentialType -eq 'InteractiveBrowser' -and $context.ClientId -eq $sdkClientId) 'Expected the interactive SDK default context.'
     }
 
     Test-Case 'foreign, persistent, or insufficient cached contexts are replaced' {
@@ -516,7 +599,23 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
         finally { $global:S8ModuleTest.GrantedScopesAfterRequest = $null }
     }
 
-    Test-Case 'default configuration provides both IDs for device code' {
+    Test-Case 'Graph reads stop if the SDK default client changes between pages' {
+        $global:S8ModuleTest.Context = $null
+        $global:S8ModuleTest.Requests.Clear()
+        $global:S8ModuleTest.Responses = @{
+            $initialUri = [pscustomobject]@{ value = @(); '@odata.nextLink' = $secondUri }
+            $secondUri = [pscustomobject]@{ value = @() }
+        }
+        try {
+            Connect-S8Graph -Scopes $scopes -TenantId $tenantId -DeviceCode | Out-Null
+            $global:S8ModuleTest.SwitchClientAfterRequest = $otherClient
+            Assert-Rejected { Get-S8GraphCollection $initialUri } 'Graph context.*changed'
+            Assert-True ($global:S8ModuleTest.Requests.Count -eq 1) 'A continuation ran after the SDK-selected client changed.'
+        }
+        finally { $global:S8ModuleTest.SwitchClientAfterRequest = $null }
+    }
+
+    Test-Case 'saved custom configuration stays compatible and explicit tenant takes precedence' {
         $saved = Set-S8Configuration -TenantId $tenantId -ClientId $clientId
         $expectedPath = if ($env:OS -eq 'Windows_NT') {
             Join-Path $env:LOCALAPPDATA 'System8/connection.json'
@@ -527,9 +626,30 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
         try {
             $context = Connect-S8Graph -Scopes $scopes -DeviceCode
             Assert-True ($context.TenantId -eq $saved.TenantId -and $context.ClientId -eq $saved.ClientId) 'Expected the saved configuration to bind sign-in.'
-            Assert-Rejected { Connect-S8Graph -Scopes $scopes -TenantId $otherTenant -DeviceCode } 'TenantId and ClientId'
+            Assert-Rejected { Connect-S8Graph -Scopes $scopes -ClientId $otherClient -DeviceCode } 'ClientId.*requires.*TenantId'
+            foreach ($invalidClient in @('', $null, 'bogus')) {
+                Assert-Rejected { Connect-S8Graph -Scopes $scopes -TenantId $otherTenant -ClientId $invalidClient } 'ClientId.*GUID'
+            }
+            $context = Connect-S8Graph -Scopes $scopes -TenantId $otherTenant -DeviceCode
+            $call = $global:S8ModuleTest.Connects[$global:S8ModuleTest.Connects.Count - 1]
+            Assert-True ($context.TenantId -eq $otherTenant -and $context.ClientId -eq $sdkClientId -and -not $call.ContainsKey('ClientId')) 'An explicit tenant should not inherit a saved custom client.'
             $context = Connect-S8Graph -Scopes $scopes -TenantId $otherTenant -ClientId $otherClient -DeviceCode
             Assert-True ($context.TenantId -eq $otherTenant -and $context.ClientId -eq $otherClient) 'Expected a complete explicit pair to override the saved configuration.'
+        }
+        finally { Remove-Item -LiteralPath $expectedPath -ErrorAction SilentlyContinue }
+    }
+
+    Test-Case 'a saved tenant-only configuration selects the SDK default client' {
+        $expectedPath = if ($env:OS -eq 'Windows_NT') {
+            Join-Path $env:LOCALAPPDATA 'System8/connection.json'
+        }
+        else { Join-Path $env:XDG_CONFIG_HOME 'system8/connection.json' }
+        $global:S8ModuleTest.Context = $null
+        try {
+            Set-S8Configuration -TenantId $otherTenant | Out-Null
+            $context = Connect-S8Graph -Scopes $scopes -DeviceCode
+            $call = $global:S8ModuleTest.Connects[$global:S8ModuleTest.Connects.Count - 1]
+            Assert-True ($context.TenantId -eq $otherTenant -and $context.ClientId -eq $sdkClientId -and -not $call.ContainsKey('ClientId')) 'Expected the saved tenant and SDK-selected default client.'
         }
         finally { Remove-Item -LiteralPath $expectedPath -ErrorAction SilentlyContinue }
     }
@@ -542,7 +662,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Disconnect-MgGraph
         $call = $global:S8ModuleTest.Connects[0]
         Assert-True ($context.ContextScope -eq 'Process' -and $global:S8ModuleTest.Disconnects -eq 1) 'Expected a fresh process-scoped sign-in.'
         Assert-True (-not $call.ContainsKey('TenantId') -and -not $call.ContainsKey('ClientId')) 'Expected the legacy Graph application and account selection.'
-        Assert-Rejected { Connect-S8Graph -Scopes $scopes -DeviceCode } 'TenantId and ClientId'
+        Assert-Rejected { Connect-S8Graph -Scopes $scopes -DeviceCode } 'requires TenantId'
         $global:S8ModuleTest.Requests.Clear()
         $global:S8ModuleTest.Responses = @{ $initialUri = [pscustomobject]@{ value = @() } }
         $global:S8ModuleTest.Context.TenantId = $otherTenant

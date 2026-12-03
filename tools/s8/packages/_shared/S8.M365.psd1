@@ -1,6 +1,6 @@
 @{
     RootModule = 'S8.M365.psm1'
-    ModuleVersion = '1.1.0'
+    ModuleVersion = '1.1.1'
     GUID = 'adf8fb8d-6980-4174-a212-a85c9eb88318'
     Author = 'System 8'
     Description = 'Read-only Microsoft 365 connections, evidence collection and report helpers for System 8.'
